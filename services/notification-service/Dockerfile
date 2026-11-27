@@ -6,7 +6,9 @@
 # docker-compose.yaml does the same (service "notification-service").
 
 # ---------- Stage 1: build the jar ----------
-FROM eclipse-temurin:21-jdk AS build
+# $BUILDPLATFORM: the jar is the same on every CPU, so it is built on the build machine's own platform, also when CI
+# builds the image for ARM (linux/arm64): Gradle never runs under emulation.
+FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk AS build
 WORKDIR /workspace
 
 # Only what the build needs; the main app's src/ isn't copied. Tests are not run here: CI has already run them.

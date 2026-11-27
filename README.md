@@ -168,8 +168,8 @@ flowchart LR
 |---|---|
 | Docker | Multi-stage images: the backend and notification-service (JDK 21 to build, JRE 21 to run) and the frontend (Node 22 to build, nginx to serve); all run as non-root users |
 | Docker Compose | PostgreSQL and Kafka; with `--profile app` also the backend, notification-service and the frontend; `--profile tools` adds a Kafka web UI |
-| GitHub Actions | CI: backend build and tests, a Docker smoke test of the whole stack, and the frontend's lint, tests and build on each push and pull request; CD: publishes the backend image after each merge to `master` |
-| GitHub Container Registry | Home of the published backend image: `ghcr.io/haushen/banking-app` (`latest`, one `sha-…` tag per commit, and a version tag per release) |
+| GitHub Actions | CI: backend build and tests, a Docker smoke test of the whole stack, and the frontend's lint, tests and build on each push and pull request; CD: publishes the three images (backend, notification-service, frontend) for Intel/AMD and ARM after each merge to `master` |
+| GitHub Container Registry | Home of the published images, each for `linux/amd64` and `linux/arm64`: `ghcr.io/haushen/banking-app` (backend), `ghcr.io/haushen/banking-app-notification-service`, `ghcr.io/haushen/banking-app-frontend` (`latest`, one `sha-…` tag per commit, and a version tag per release) |
 
 ---
 
@@ -650,9 +650,11 @@ A second job builds the three Docker images, starts the whole stack through Dock
 backends' `/actuator/health` to answer UP, and checks that nginx serves the app, forwards `/api` to the backend, and
 forwards `/api/notifications` to notification-service, which accepts a token the backend issued.
 A third job lints, tests and builds the frontend.
-After a merge to `master`, and only if the build and Docker jobs passed, a fourth job publishes the backend image
-to GitHub Container Registry.
-Pushing a version tag such as `v0.1.0` runs the same checks, publishes the image as `0.1.0` and creates a GitHub Release.
+After a merge to `master`, and only if the build, Docker and frontend jobs passed, a fourth job publishes the three
+images (backend, notification-service, frontend) to GitHub Container Registry, each for Intel/AMD and ARM servers
+(the jar and the static files are built once; only the ARM image's small runtime stage runs under emulation).
+Pushing a version tag such as `v0.1.0` runs the same checks, publishes the images as `0.1.0` and creates a GitHub
+Release.
 
 The security tests are black-box HTTP tests: a real embedded server on a random port, real JWTs, a real database
 with every Flyway migration applied. Because they only talk HTTP, they stay valid while the code behind the

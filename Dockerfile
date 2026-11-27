@@ -2,7 +2,9 @@
 
 # ---------- Stage 1: build the jar ----------
 # Full JDK 21 (same version as the Gradle toolchain in build.gradle.kts).
-FROM eclipse-temurin:21-jdk AS build
+# $BUILDPLATFORM: the jar is the same on every CPU, so it is always built on the build machine's own platform, also
+# when CI builds the image for ARM (linux/arm64, the live demo's server): Gradle never runs under emulation.
+FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk AS build
 WORKDIR /workspace
 
 # Only what the build needs. Tests are not run here: CI has already run them.
