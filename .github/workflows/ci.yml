@@ -59,11 +59,12 @@ jobs:
 
   # Builds the Docker images and proves that they really start: PostgreSQL, the backend and the frontend
   # come up with Docker Compose, the backend must answer UP on /actuator/health, and the frontend's nginx
-  # must serve the app and forward /api. This job pushes nothing.
+  # must serve the app and forward /api. Then the live demo's stack (deploy/) runs with the same images, behind Caddy
+  # over HTTPS, with the demo profile. This job pushes nothing.
   docker:
     name: docker
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Check out the code
@@ -132,6 +133,62 @@ jobs:
       - name: Show the logs if something failed
         if: ${{ failure() }}
         run: docker compose --profile app logs app notification-service frontend
+
+      # The live demo's stack (deploy/docker-compose.yaml) with the images built above instead of the published ones,
+      # and DOMAIN=localhost, so Caddy uses its own local certificate instead of Let's Encrypt (hence --insecure).
+      # Same files as on the server: Caddy -> nginx -> services, demo profile, only ports 80 and 443 published.
+      - name: Start the live-demo stack (deploy/) with these images
+        run: |
+          docker compose --profile app down
+          cd deploy
+          {
+            echo "DOMAIN=localhost"
+            echo "JWT_SECRET=$(openssl rand -base64 48 | tr -d '\n')"
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+            echo "APP_IMAGE=banking-app:local"
+            echo "NOTIFICATION_IMAGE=notification-service:local"
+            echo "FRONTEND_IMAGE=banking-frontend:local"
+          } > .env
+          docker compose up --detach
+
+      # The demo seeds itself on the first start; the login page's demo logins answer once the app is up.
+      - name: Wait until the demo answers through Caddy
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl --silent --fail --insecure https://localhost/api/demo/logins | grep --quiet '"weiming"'; then
+              echo "The demo answers over HTTPS (attempt $attempt)."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "The demo did not answer within 5 minutes."
+          exit 1
+
+      - name: Check the live-demo stack over HTTPS
+        run: |
+          # http is redirected to https
+          curl --silent --output /dev/null --write-out '%{http_code} %{redirect_url}\n' http://localhost/ \
+            | grep --quiet --extended-regexp '^30[18] https://localhost/'
+          echo "http redirects to https."
+          # The React app, and a demo login works through Caddy and nginx (tokens + the Secure refresh cookie)
+          curl --silent --fail --insecure https://localhost/ | grep --quiet '<div id="root">'
+          TOKEN=$(curl --silent --fail --insecure -X POST https://localhost/api/auth/login \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"weiming","password":"Demo1234!"}' | jq --raw-output .accessToken)
+          [[ -n "$TOKEN" && "$TOKEN" != "null" ]]
+          echo "weiming logs in over HTTPS."
+          # notification-service answers through the same route
+          curl --silent --fail --insecure -H "Authorization: Bearer $TOKEN" \
+            https://localhost/api/notifications/unread-count | grep --quiet '"unread"'
+          echo "notification-service reachable."
+          # The backend sees https (Caddy -> nginx -> app): Swagger's server URL is https://localhost
+          curl --silent --fail --insecure https://localhost/v3/api-docs | grep --quiet '"url":"https://localhost"'
+          echo "The backend builds https URLs behind Caddy."
+
+      - name: Show the live-demo logs if something failed
+        if: ${{ failure() }}
+        working-directory: deploy
+        run: docker compose logs caddy frontend app notification-service
 
   # Lints, tests and builds the React frontend in frontend/. Runs in parallel with the backend jobs; publish waits
   # for it, because the frontend image is published too.

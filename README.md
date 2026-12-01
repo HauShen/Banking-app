@@ -48,6 +48,10 @@ SPRING_PROFILES_ACTIVE=demo docker compose -p banking-demo --profile app up --bu
 ```
 Open **http://localhost:3000**. To throw the demo away afterwards: `docker compose -p banking-demo --profile app down -v`.
 
+**How it's hosted:** [`deploy/`](deploy/README.md): one Oracle Cloud Always Free ARM server running the images CI
+publishes, Caddy in front for HTTPS (Let's Encrypt) on a DuckDNS address, only ports 80 and 443 open. CI starts the
+same stack on every pull request and checks it over HTTPS.
+
 ---
 
 ## 📸 Screenshots
