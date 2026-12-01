@@ -2,6 +2,22 @@
 # no CORS, and the refresh cookie (SameSite=Strict, Path=/api/auth) works as in development.
 # /api/notifications goes to notification-service, everything else under /api to the main app.
 
+# The scheme the visitor used. On the live demo this nginx sits behind Caddy, which does HTTPS and reaches nginx over
+# plain http, so Caddy's X-Forwarded-Proto ("https") is passed on; without an outer proxy (local Docker Compose) it is
+# nginx's own scheme. Caddy replaces any X-Forwarded-Proto a visitor sends, so it can't be faked on the live demo.
+map $http_x_forwarded_proto $forwarded_proto {
+    default $http_x_forwarded_proto;
+    ""      $scheme;
+}
+
+# The port in the browser's address (localhost:3000 -> 3000), so the backend builds correct absolute URLs (redirects,
+# the API docs' server URL); otherwise it would assume 80/443. Empty when the address has no port (the live demo: https
+# on 443): nginx then sends no X-Forwarded-Port and the backend uses the scheme's default port.
+map $http_host $forwarded_port {
+    "~:([0-9]+)$" $1;
+    default       "";
+}
+
 server {
     listen 8080;
     server_name _;
@@ -18,13 +34,29 @@ server {
     location /api/ {
         proxy_pass ${API_UPSTREAM};
         proxy_http_version 1.1;
-        # Host with the port the browser used (e.g. localhost:3000), and the client's address and scheme.
+        # Host with the port the browser used (e.g. localhost:3000), and the client's address, scheme and port.
         # The backend trusts these from internal addresses (server.forward-headers-strategy=native), so login
-        # throttling counts per real client IP instead of per nginx container.
+        # throttling counts per real client IP instead of per nginx container, and absolute URLs it builds use the
+        # address the visitor sees (https://<domain> on the live demo, not http://app:8080).
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Port $forwarded_port;
+        proxy_read_timeout 60s;
+    }
+
+    # Swagger UI and the OpenAPI document come from the main app (on in the dev and demo profiles; otherwise the
+    # app answers 404). /swagger-ui.html redirects to /swagger-ui/index.html, and the document names the server URL
+    # Swagger's "Try it out" calls: both are built from the headers below, so they are right locally and live.
+    location ~ ^/(swagger-ui|v3/api-docs) {
+        proxy_pass ${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Port $forwarded_port;
         proxy_read_timeout 60s;
     }
 
@@ -36,7 +68,8 @@ server {
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Port $forwarded_port;
         proxy_read_timeout 60s;
     }
 

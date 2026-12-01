@@ -103,6 +103,13 @@ jobs:
           # (its JSON comes from Spring Boot, so the request went through nginx to the backend and its database).
           curl --silent --fail http://localhost:3000/api/auth/bootstrap-status | grep --quiet '"adminExists"'
           echo "API reachable through nginx."
+          # Swagger comes through nginx too (dev profile), and the backend builds URLs from the address the visitor
+          # used: the API document names http://localhost:3000 (port included), and behind an HTTPS proxy like the
+          # live demo's Caddy (Host + X-Forwarded-Proto: https) it names https://<that host>.
+          curl --silent --fail http://localhost:3000/v3/api-docs | grep --quiet '"url":"http://localhost:3000"'
+          curl --silent --fail -H 'Host: demo.example.org' -H 'X-Forwarded-Proto: https' \
+            http://localhost:3000/v3/api-docs | grep --quiet '"url":"https://demo.example.org"'
+          echo "Swagger reachable; the backend sees the visitor's scheme, host and port."
 
       - name: Show the logs if something failed
         if: ${{ failure() }}

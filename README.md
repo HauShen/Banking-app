@@ -245,6 +245,7 @@ The `dev` profile creates a demo admin on first start, when no admin exists yet:
 ./gradlew :bootRun --args='--spring.profiles.active=dev'
 ```
 Backend runs on `http://localhost:8080`. Swagger UI (dev profile only): `http://localhost:8080/swagger-ui/index.html`
+(with Docker Compose also through the frontend: `http://localhost:3000/swagger-ui/index.html`)
 (log in with `POST /api/auth/login`, then paste the `accessToken` into **Authorize**).
 If the frontend runs somewhere other than `http://localhost:5173`, set `CORS_ALLOWED_ORIGINS` (comma-separated).
 
@@ -574,7 +575,7 @@ Ownership rules live in the application layer: the web adapter turns the logged-
   never with a 500.
 - CORS only allows the configured frontend origin (`CORS_ALLOWED_ORIGINS`, default `http://localhost:5173`)
   and only the `Authorization` and `Content-Type` headers.
-- Swagger UI and the API docs are only enabled in the `dev` profile.
+- Swagger UI and the API docs are only enabled in the `dev` profile and in the live demo (`demo` profile).
 - Transaction responses never contain another user's internal id.
 - An idempotency key belongs to the account that first used it: reusing another account's key returns 400
   instead of that account's transaction — also when both requests arrive at the same moment.
