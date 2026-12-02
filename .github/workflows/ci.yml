@@ -59,11 +59,12 @@ jobs:
 
   # Builds the Docker images and proves that they really start: PostgreSQL, the backend and the frontend
   # come up with Docker Compose, the backend must answer UP on /actuator/health, and the frontend's nginx
-  # must serve the app and forward /api. This job pushes nothing.
+  # must serve the app and forward /api. Then the live demo's stack (deploy/) runs with the same images, behind Caddy
+  # over HTTPS, with the demo profile. This job pushes nothing.
   docker:
     name: docker
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Check out the code
@@ -103,6 +104,13 @@ jobs:
           # (its JSON comes from Spring Boot, so the request went through nginx to the backend and its database).
           curl --silent --fail http://localhost:3000/api/auth/bootstrap-status | grep --quiet '"adminExists"'
           echo "API reachable through nginx."
+          # Swagger comes through nginx too (dev profile), and the backend builds URLs from the address the visitor
+          # used: the API document names http://localhost:3000 (port included), and behind an HTTPS proxy like the
+          # live demo's Caddy (Host + X-Forwarded-Proto: https) it names https://<that host>.
+          curl --silent --fail http://localhost:3000/v3/api-docs | grep --quiet '"url":"http://localhost:3000"'
+          curl --silent --fail -H 'Host: demo.example.org' -H 'X-Forwarded-Proto: https' \
+            http://localhost:3000/v3/api-docs | grep --quiet '"url":"https://demo.example.org"'
+          echo "Swagger reachable; the backend sees the visitor's scheme, host and port."
 
       - name: Show the logs if something failed
         if: ${{ failure() }}
@@ -126,8 +134,64 @@ jobs:
         if: ${{ failure() }}
         run: docker compose --profile app logs app notification-service frontend
 
-  # Lints, tests and builds the React frontend in frontend/. Runs in parallel with the backend jobs.
-  # The frontend is not part of the published image yet (it gets its own image later), so publish doesn't wait for it.
+      # The live demo's stack (deploy/docker-compose.yaml) with the images built above instead of the published ones,
+      # and DOMAIN=localhost, so Caddy uses its own local certificate instead of Let's Encrypt (hence --insecure).
+      # Same files as on the server: Caddy -> nginx -> services, demo profile, only ports 80 and 443 published.
+      - name: Start the live-demo stack (deploy/) with these images
+        run: |
+          docker compose --profile app down
+          cd deploy
+          {
+            echo "DOMAIN=localhost"
+            echo "JWT_SECRET=$(openssl rand -base64 48 | tr -d '\n')"
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+            echo "APP_IMAGE=banking-app:local"
+            echo "NOTIFICATION_IMAGE=notification-service:local"
+            echo "FRONTEND_IMAGE=banking-frontend:local"
+          } > .env
+          docker compose up --detach
+
+      # The demo seeds itself on the first start; the login page's demo logins answer once the app is up.
+      - name: Wait until the demo answers through Caddy
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl --silent --fail --insecure https://localhost/api/demo/logins | grep --quiet '"weiming"'; then
+              echo "The demo answers over HTTPS (attempt $attempt)."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "The demo did not answer within 5 minutes."
+          exit 1
+
+      - name: Check the live-demo stack over HTTPS
+        run: |
+          # http is redirected to https
+          curl --silent --output /dev/null --write-out '%{http_code} %{redirect_url}\n' http://localhost/ \
+            | grep --quiet --extended-regexp '^30[18] https://localhost/'
+          echo "http redirects to https."
+          # The React app, and a demo login works through Caddy and nginx (tokens + the Secure refresh cookie)
+          curl --silent --fail --insecure https://localhost/ | grep --quiet '<div id="root">'
+          TOKEN=$(curl --silent --fail --insecure -X POST https://localhost/api/auth/login \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"weiming","password":"Demo1234!"}' | jq --raw-output .accessToken)
+          [[ -n "$TOKEN" && "$TOKEN" != "null" ]]
+          echo "weiming logs in over HTTPS."
+          # notification-service answers through the same route
+          curl --silent --fail --insecure -H "Authorization: Bearer $TOKEN" \
+            https://localhost/api/notifications/unread-count | grep --quiet '"unread"'
+          echo "notification-service reachable."
+          # The backend sees https (Caddy -> nginx -> app): Swagger's server URL is https://localhost
+          curl --silent --fail --insecure https://localhost/v3/api-docs | grep --quiet '"url":"https://localhost"'
+          echo "The backend builds https URLs behind Caddy."
+
+      - name: Show the live-demo logs if something failed
+        if: ${{ failure() }}
+        working-directory: deploy
+        run: docker compose logs caddy frontend app notification-service
+
+  # Lints, tests and builds the React frontend in frontend/. Runs in parallel with the backend jobs; publish waits
+  # for it, because the frontend image is published too.
   frontend:
     name: frontend
     runs-on: ubuntu-latest
@@ -161,69 +225,100 @@ jobs:
       - name: Build
         run: npm run build
 
-  # Runs only on master (that is: after a pull request is merged), and only when both jobs above passed.
-  # Publishes the image to GitHub Container Registry as ghcr.io/haushen/banking-app
+  # Runs only on master (that is: after a pull request is merged) and on version tags, and only when the three jobs
+  # above passed. Publishes the three images to GitHub Container Registry, each for Intel/AMD (linux/amd64) and ARM
+  # (linux/arm64, the live demo's Oracle Cloud server), so the server only pulls them (deploy/):
+  #   ghcr.io/haushen/banking-app                       the backend
+  #   ghcr.io/haushen/banking-app-notification-service  notification-service
+  #   ghcr.io/haushen/banking-app-frontend              the React app behind nginx
+  #   master      -> tags "latest" and "sha-xxxxxxx"
+  #   tag v1.2.3  -> tag "1.2.3"
+  # The jar and the static files are built once on the runner's own platform (--platform=$BUILDPLATFORM in the
+  # Dockerfiles); only the small runtime stage of the ARM image runs under QEMU.
   publish:
-    name: publish
-    needs: [ build, docker ]
+    name: publish (${{ matrix.image }})
+    needs: [ build, docker, frontend ]
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: banking-app
+            context: .
+            dockerfile: Dockerfile
+          - image: banking-app-notification-service
+            context: .
+            dockerfile: services/notification-service/Dockerfile
+          - image: banking-app-frontend
+            context: frontend
+            dockerfile: frontend/Dockerfile
 
     steps:
       - name: Check out the code
         uses: actions/checkout@v6
 
-      # GITHUB_TOKEN is created by GitHub for this run and expires with it: there is no stored password.
+      # QEMU runs the ARM image's runtime stage (creating the non-root user) on the x86 runner.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
       - name: Log in to GitHub Container Registry
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-      - name: Build the image
+      # One multi-platform image per tag; the push is retried like before, the layers stay in the builder's cache.
+      - name: Build and push the image
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+          CONTEXT: ${{ matrix.context }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
         run: |
-          docker build \
-            --tag banking-app:publish \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            .
-
-      # One tag at a time, each with up to 3 attempts: the registry sometimes refuses a push for no good
-      # reason (it did on the very first publish) and accepts the same push a few seconds later.
-      - name: Push the image
-        run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"   # image names must be lower case
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"   # image names must be lower case
+          IMAGE="ghcr.io/$OWNER/$IMAGE_NAME"
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             TAGS=("${GITHUB_REF_NAME#v}")           # v1.2.3 -> 1.2.3
           else
             TAGS=("latest" "sha-${GITHUB_SHA::7}")
           fi
-          
+          TAG_ARGS=()
           for tag in "${TAGS[@]}"; do
-            docker tag banking-app:publish "$IMAGE:$tag"
-            pushed=false
-            for attempt in 1 2 3; do
-              if docker push "$IMAGE:$tag"; then
-                pushed=true
-                break
-              fi
-              echo "Push of $IMAGE:$tag failed (attempt $attempt of 3). Waiting 15 seconds."
-              sleep 15
-            done
-            if [[ "$pushed" != "true" ]]; then
-              echo "Giving up on $IMAGE:$tag."
-              exit 1
-            fi
-            echo "Published \`$IMAGE:$tag\`" >> "$GITHUB_STEP_SUMMARY"
+            TAG_ARGS+=(--tag "$IMAGE:$tag")
           done
 
-  # Runs only for version tags, after the image is published: creates the GitHub Release for that tag,
+          pushed=false
+          for attempt in 1 2 3; do
+            if docker buildx build \
+                --platform linux/amd64,linux/arm64 \
+                --file "$DOCKERFILE" \
+                "${TAG_ARGS[@]}" \
+                --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+                --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+                --push \
+                "$CONTEXT"; then
+              pushed=true
+              break
+            fi
+            echo "Build or push of $IMAGE failed (attempt $attempt of 3). Waiting 15 seconds."
+            sleep 15
+          done
+          if [[ "$pushed" != "true" ]]; then
+            echo "Giving up on $IMAGE."
+            exit 1
+          fi
+          for tag in "${TAGS[@]}"; do
+            echo "Published \`$IMAGE:$tag\` (linux/amd64, linux/arm64)" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  # Runs only for version tags, after the images are published: creates the GitHub Release for that tag,
   # with notes generated from the pull requests merged since the previous release.
-  #   master      -> tags "latest" and "sha-xxxxxxx"
-  #   tag v1.2.3  -> tag "1.2.3"
   release:
     name: release
     needs: publish
@@ -238,10 +333,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          VERSION="${GITHUB_REF_NAME#v}"
+          NOTES="Docker images (linux/amd64, linux/arm64):"
+          for name in banking-app banking-app-notification-service banking-app-frontend; do
+            NOTES+=$'\n'"- \`ghcr.io/$OWNER/$name:$VERSION\`"
+          done
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --verify-tag \
             --generate-notes \
-            --notes "Docker image: \`$IMAGE\`"
+            --notes "$NOTES"

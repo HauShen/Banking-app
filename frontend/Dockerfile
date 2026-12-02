@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # ---------- Stage 1: build the static files ----------
-FROM node:22-alpine AS build
+# $BUILDPLATFORM: HTML, JS and CSS are the same on every CPU, so they are built on the build machine's own platform,
+# also when CI builds the image for ARM (linux/arm64): npm never runs under emulation.
+FROM --platform=$BUILDPLATFORM node:22-alpine AS build
 WORKDIR /app
 
 # Dependencies first, so this layer is reused while only the source changes.

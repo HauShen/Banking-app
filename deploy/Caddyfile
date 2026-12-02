@@ -1,0 +1,10 @@
+# Caddy in front of the live demo (deploy/docker-compose.yaml). DOMAIN comes from .env, e.g. haubank.duckdns.org.
+# Caddy gets and renews the HTTPS certificate for it from Let's Encrypt by itself and redirects http to https.
+# With DOMAIN=localhost (trying the stack on your own computer) it uses its own local certificate instead.
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Everything goes to the frontend's nginx, which serves the React app and forwards /api and Swagger to the
+	# services. Caddy sets X-Forwarded-For / -Proto / -Host itself and ignores any a visitor sends.
+	reverse_proxy frontend:8080
+}
